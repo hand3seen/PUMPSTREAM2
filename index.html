@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Headmosh Tri-Beat (No Bloom, Extra Reactive)</title>
+<style>
+  html,body{margin:0;background:#000;overflow:hidden;font-family:system-ui,Inter,Arial}
+  canvas{display:block}
+  #hud{position:fixed;left:12px;top:12px;color:#cfe;opacity:.9;
+       background:rgba(0,0,0,.45);border:1px solid #2b2f38;border-radius:10px;
+       padding:8px 10px;font-size:12px}
+  #meter{margin-top:6px;width:220px;height:8px;background:#111;border:1px solid #333;border-radius:999px;overflow:hidden}
+  #meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,#27ffbe,#4ca5ff)}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/addons/p5.sound.min.js"></script>
+</head>
+<body>
+<div id="hud">
+  <b>Headmosh Tri-Beat</b> — No Bloom<br/>
+  <b>[M]</b> mic  <b>[K/J]</b> sens  <b>[H]</b> bass bias<br/>
+  <div id="meter"><i></i></div>
+  <div id="stats"></div>
+</div>
+
+<script>
+let mic, fft, amp, peakLow;
+let started = false;
+
+let t = 0;
+let sensitivity = 1.7;     // higher baseline for punch
+let extraBassBias = true;  // emphasize low end
+let energy = 0;            // visual envelope (can exceed 1 briefly)
+
+let rms = 0;               // auto-gain rolling average of amplitude
+const RMS_ATTACK = 0.12;
+const RMS_DECAY  = 0.01;
+
+function setup(){
+  createCanvas(windowWidth, windowHeight);
+  pixelDensity(1);
+  angleMode(RADIANS);
+  noFill();
+
+  // audio chain
+  fft = new p5.FFT(0.08, 2048);   // low smoothing, more bins
+  amp = new p5.Amplitude(0.02);
+  peakLow = new p5.PeakDetect(38, 160, 0.1, 18); // sensitive to kicks
+}
+
+function windowResized(){
+  resizeCanvas(windowWidth, windowHeight);
+}
+
+function keyPressed(){
+  if (key==='M'||key==='m') toggleMic();
+  if (key==='K'||key==='k') sensitivity = min(3.0, sensitivity + 0.08);
+  if (key==='J'||key==='j') sensitivity = max(0.5, sensitivity - 0.08);
+  if (key==='H'||key==='h') extraBassBias = !extraBassBias;
+}
+
+async function toggleMic(){
+  try{
+    if (!mic) mic = new p5.AudioIn();
+    await userStartAudio();
+    await getAudioContext().resume();
+    if (!started){
+      await mic.start();
+      fft.setInput(mic);
+      amp.setInput(mic);
+      started = true;
+    } else {
+      mic.stop();
+      started = false;
+    }
+  }catch(e){
+    console.warn('Mic error', e);
+  }
+}
+
+function draw(){
+  background(0, 24); // subtle trail, NOT a bloom/composite
+
+  // ----- AUDIO ENVELOPE (LOUD / CLEAR) -----
+  const ATTACK = 0.95;
+  const DECAY  = 0.22;
+  const BASS_BIAS = extraBassBias ? 0.80 : 0.60;
+
+  let target = 0;
+  let levelVis = 0;
+
+  if (started){
+    const spec = fft.analyze();
+    const low   = fft.getEnergy(38, 160);
+    const mid   = fft.getEnergy(160, 1500);
+    const high  = fft.getEnergy(1500, 6000);
+
+    // spectral mix + amplitude normalization
+    let e = (low * BASS_BIAS + mid * 0.22 + high * 0.06) / 255;
+
+    const lvl = amp.getLevel();               // ~0..0.3 typical
+    if (lvl > rms) rms += (lvl - rms) * RMS_ATTACK;
+    else           rms += (lvl - rms) * RMS_DECAY;
+
+    const norm = rms > 0.0005 ? constrain(lvl / (rms*1.2), 0, 3.0) : 0;
+    e = max(e, norm * 1.0);                   // let amplitude drive strongly
+
+    // kicks add big punch
+    peakLow.update(fft);
+    if (peakLow.isDetected) e = min(1.6, e + 0.55);
+
+    target = min(1.6, e * sensitivity);
+    levelVis = norm;
+  }
+
+  energy += (target - energy) * (target > energy ? ATTACK : DECAY);
+
+  // ----- VISUALS: TRIANGLE RING -----
+  push();
+  translate(width/2, height/2);
+
+  const count = 18;                     // number of triangles
+  const baseR = min(width, height)*0.28;
+  const bass  = fft.getEnergy(38,160)/255 || 0;
+  const mid   = fft.getEnergy(160,1500)/255 || 0;
+  const treb  = fft.getEnergy(1500,6000)/255 || 0;
+
+  // rotation speeds driven by bands
+  t += 0.01 + bass*0.06 + mid*0.03 + treb*0.015;
+
+  // global flash on big hits (still no bloom)
+  if (energy > 1.1){
+    const a = map(energy, 1.1, 1.6, 30, 80);
+    stroke(255, a); strokeWeight(1);
+    circle(0,0, baseR*2.6);
+  }
+
+  for (let i=0; i<count; i++){
+    push();
+    const ang = (TWO_PI/count)*i + t*(0.5 + treb*0.6);
+    rotate(ang);
+
+    // per-triangle scale reacts strongly to bass/mid
+    const scaleBeat = 1.0 + energy*0.9 + bass*0.6 + mid*0.3;
+    const r = baseR * (0.9 + bass*0.5);
+
+    // stroke weight reacts clearly
+    const sw = 1.2 + energy*3.2 + bass*2.0;
+    strokeWeight(sw);
+
+    // color shifts with spectrum (cool-to-hot)
+    const rC = 80  + 175*bass;
+    const gC = 150 + 105*mid;
+    const bC = 255 - 180*bass + 60*treb;
+    stroke(rC, gC, bC, 220);
+
+    // triangle geometry (slight jitter from energy)
+    const jitter = 10*(energy) + 6*treb;
+    const topY   = -r*scaleBeat + random(-jitter, jitter);
+    const baseX  = 90*scaleBeat + random(-jitter, jitter);
+    const baseY  = 70*scaleBeat + random(-jitter, jitter);
+
+    // draw
+    triangle(0, topY, -baseX, baseY, baseX, baseY);
+    pop();
+  }
+  pop();
+
+  // tiny center indicator
+  noStroke(); fill(255, 220); circle(width/2, height/2, 2 + energy*3);
+
+  // ----- HUD / METER -----
+  const meter = document.querySelector('#meter i');
+  if (meter) meter.style.width = (min(1, levelVis)*100).toFixed(1)+'%';
+  const stats = document.querySelector('#stats');
+  if (stats) stats.textContent =
+    `Sens ${sensitivity.toFixed(2)}  Energy ${energy.toFixed(2)}  BassBias ${extraBassBias?'ON':'OFF'}`;
+}
+</script>
+</body>
+</html>
